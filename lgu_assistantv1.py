@@ -1,3 +1,4 @@
+import os
 import re
 import random
 import logging
@@ -37,11 +38,23 @@ EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 # BGE models are trained to see this instruction in front of the query
 # (not in front of the documents)
 EMBED_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
-LLM_MODEL = "gemma3:4b"
+# Can be overridden for testing without editing this file, e.g.
+#   $env:LGU_LLM_MODEL="llama3:8b"; $env:LGU_NUM_CTX="8192"
+LLM_MODEL = os.environ.get("LGU_LLM_MODEL", "gemma3:4b")
 
 CHUNK_SIZE = 700
 CHUNK_OVERLAP = 100
 TOP_K = 5
+
+# A PDF table up to this size (characters) is kept as one chunk, e.g. the
+# steps table of one Citizen's Charter service. Bigger tables (the list of
+# officials) are split into one chunk per row.
+TABLE_WHOLE_MAX = 1600
+
+# A whole PDF up to this size (characters) is kept as ONE chunk, so a
+# short one-service document is always retrieved complete.
+# 5 chunks of this size + the system prompt still fit in LLM_NUM_CTX.
+DOC_WHOLE_MAX = 3200
 
 # Text chunks shorter than this (e.g. a lone heading) are merged
 # into the next chunk of the same file
@@ -49,7 +62,16 @@ MIN_CHUNK_CHARS = 200
 
 # Context window for the LLM. The system prompt alone is ~2,500 tokens,
 # so 4096 made Ollama silently cut off the start of the prompt (the rules).
-LLM_NUM_CTX = 8192
+# Whole one-service chunks (DOC_WHOLE_MAX) need a little more room.
+LLM_NUM_CTX = int(os.environ.get("LGU_NUM_CTX", "10240"))
+
+# How many model layers Ollama puts on the GPU. Not set = Ollama decides
+# (normal use). Set LGU_NUM_GPU=0 to run on the CPU only, e.g. to see how
+# a PC without a graphics card would perform:  $env:LGU_NUM_GPU="0"
+LLM_GPU_OPTIONS = (
+    {"num_gpu": int(os.environ["LGU_NUM_GPU"])}
+    if os.environ.get("LGU_NUM_GPU") else {}
+)
 
 # Print every retrieved chunk (useful while testing the knowledge base)
 SHOW_RETRIEVED_CHUNKS = True
@@ -212,10 +234,39 @@ def clean_cell(cell: str | None) -> str:
     return text
 
 
+def is_list_cell(value: str) -> bool:
+    """
+    A cell clean_cell() joined as a list: UPPERCASE items separated by
+    '; ' (e.g. the names in the Officer of the Day column). A normal cell
+    such as "Barangay Kagawad; Barangay Staff" is not a list.
+    """
+    items = value.split("; ")
+    return len(items) > 1 and all(i == i.upper() for i in items)
+
+
+def first_row_is_bold(page, table) -> bool | None:
+    """
+    True if every non-empty cell of the table's first row is bold (a real
+    header row), False if not, None if the PDF has no font information.
+    """
+    seen = False
+    for cell in table.rows[0].cells:
+        if cell is None:
+            continue
+        chars = [c for c in page.crop(cell).chars if c["text"].strip()]
+        if not chars:
+            continue
+        seen = True
+        if not all("bold" in c["fontname"].lower() for c in chars):
+            return False
+    return True if seen else None
+
+
 def find_table_title(page, table_top: float, min_top: float) -> str:
     """
     The title of a table is the block of text lines sitting directly
     above it (within 40pt, lines no more than 10pt apart).
+    A block of more than 2 lines is a paragraph, not a title.
     """
 
     lines = [
@@ -232,6 +283,9 @@ def find_table_title(page, table_top: float, min_top: float) -> str:
             break
         title_lines.insert(0, ln["text"].strip())
         limit = ln["top"]
+
+    if len(title_lines) > 2:
+        return ""
 
     return " ".join(title_lines)
 
@@ -268,24 +322,56 @@ def extract_pdf_tables_and_text(file_path: Path):
                     continue
 
                 title = find_table_title(page, table.bbox[1], prev_bottom)
+                is_first_on_page = prev_bottom == 0
                 prev_bottom = table.bbox[3]
                 last = tables[-1] if tables else None
 
-                same_shape = last and len(last["header"]) == len(rows[0])
-                repeats_header = same_shape and [
+                # Only the first table on a NEW page can continue the
+                # previous table (two tables on one page are separate)
+                same_shape = (
+                    last is not None
+                    and is_first_on_page
+                    and page_no > last["pages"][-1]
+                    and last["columns"] == len(rows[0])
+                )
+                repeats_header = same_shape and last["header"] and [
                     c.lower() for c in rows[0]
                 ] == [c.lower() for c in last["header"]]
 
                 if same_shape and (repeats_header or not title):
                     # Continuation of the previous table on a new page
-                    last["rows"].extend(rows[1:] if repeats_header else rows)
+                    new_rows = rows[1:] if repeats_header else rows
+
+                    # A row cut by the page break continues in the first
+                    # row of the new page, which then has empty cells:
+                    # glue it back onto the row it belongs to.
+                    if new_rows and last["rows"] and "" in new_rows[0] \
+                            and not any("TOTAL" in c for c in new_rows[0]):
+                        prev = last["rows"][-1]
+                        last["rows"][-1] = [
+                            f"{a} {b}".strip() for a, b in zip(prev, new_rows[0])
+                        ]
+                        new_rows = new_rows[1:]
+
+                    last["rows"].extend(new_rows)
                     last["pages"].append(page_no)
                     continue
 
+                bold = first_row_is_bold(page, table)
+
+                if bold is False and len(rows[0]) == 2:
+                    # Two columns without a header row: a list of
+                    # "label | value" pairs (e.g. Office / Classification /
+                    # Who may avail)
+                    header, body = [], rows
+                else:
+                    header, body = rows[0], rows[1:]
+
                 tables.append({
                     "title": title,
-                    "header": rows[0],
-                    "rows": rows[1:],
+                    "header": header,
+                    "rows": body,
+                    "columns": len(rows[0]),
                     "pages": [page_no],
                 })
 
@@ -349,7 +435,7 @@ def reverse_list_view(table: dict, header: list[str]) -> list[str]:
     row_names = {}  # row key (e.g. MONDAY) -> every name in that row
 
     for row in table["rows"]:
-        if len(row) < 2 or not row[0] or "; " not in row[1]:
+        if len(row) < 2 or not row[0] or not is_list_cell(row[1]):
             continue
         row_names[row[0]] = row[1].split("; ")
         for name in row_names[row[0]]:
@@ -388,17 +474,31 @@ def table_to_documents(table: dict, base_meta: dict) -> list[Document]:
     "who are the barangay officials?" that need every row at once.
     """
 
+    pages = ", ".join(str(p) for p in table["pages"])
+
+    # Two-column table without a header row: "Label: value" lines
+    # (e.g. Office or Division / Classification / Who may avail)
+    if not table["header"]:
+        lines = [f"{r[0]}: {r[1]}" for r in table["rows"] if r[0] or r[1]]
+        return [Document(
+            page_content="\n".join(lines),
+            metadata={**base_meta, "section": table["title"] or "Details",
+                      "content_type": "table", "page": pages},
+        )]
+
     header = [h.title() if h else f"Column {i + 1}"
               for i, h in enumerate(table["header"])]
-    title = table["title"] or "Table"
-    pages = ", ".join(str(p) for p in table["pages"])
+    # No title above the table: name it after its columns
+    # (e.g. "Checklist Of Requirements / Where To Secure")
+    title = table["title"] or " / ".join(header)
+    has_lists = any(is_list_cell(v) for row in table["rows"] for v in row[1:])
 
     row_lines = []
     row_display = {}   # embedded row text -> text shown to the LLM
 
     for row in table["rows"]:
 
-        if any("; " in v for v in row[1:]):
+        if any(is_list_cell(v) for v in row[1:]):
             # Row with a list cell (e.g. a day and its officers): write it
             # as a numbered block that repeats the row key. A small LLM
             # copies from neighbouring rows when they sit on one line each.
@@ -407,13 +507,24 @@ def table_to_documents(table: dict, base_meta: dict) -> list[Document]:
             for h, v in zip(header[1:], row[1:]):
                 if not v:
                     continue
-                items = v.split("; ")
+                items = v.split("; ") if is_list_cell(v) else [v]
                 if len(items) > 1:
                     parts.append(f"{h} on {key} ({len(items)} names):")
                     parts += [f"  {n}. {item}" for n, item in enumerate(items, 1)]
                 else:
                     parts.append(f"{h} on {key}: {v}")
             row_lines.append("\n".join(parts) + "\n")
+            continue
+
+        # The TOTAL row of a steps table: say plainly that these are the
+        # totals for the whole service (the LLM answered "P0" from a
+        # single step instead of the P30.00 total)
+        if any(v.strip().upper() == "TOTAL" for v in row):
+            fields = [f"TOTAL {h} for the whole service: {v}"
+                      for h, v in zip(header, row)
+                      if v and v.strip().upper() != "TOTAL"]
+            row_lines.append(" | ".join(fields))
+            row_display[row_lines[-1]] = "\n".join(fields)
             continue
 
         # "Column: value | Column: value" on one line. (One field per line
@@ -438,8 +549,13 @@ def table_to_documents(table: dict, base_meta: dict) -> list[Document]:
     def shown(line):
         return row_display.get(line, line).strip()
 
-    # A small plain table stays together in one chunk
-    if len("\n".join(row_lines)) <= CHUNK_SIZE:
+    # A table without list cells stays together up to TABLE_WHOLE_MAX
+    # (e.g. the step-by-step table of one service: its steps, fees and
+    # processing times belong together). A list table (the OD schedule)
+    # stays together only when small.
+    whole_limit = CHUNK_SIZE if has_lists else TABLE_WHOLE_MAX
+
+    if len("\n".join(row_lines)) <= whole_limit:
         return [Document(
             page_content="\n".join(row_lines),
             metadata={**meta,
@@ -498,6 +614,50 @@ def table_to_documents(table: dict, base_meta: dict) -> list[Document]:
     return docs
 
 
+def service_summary(tables: list[dict]) -> str:
+    """
+    One summary line for a one-service document (a Citizen's Charter page),
+    taken only from its own tables: the TOTAL row and the requirements.
+    It goes at the top of the chunk, because a small LLM reading a long
+    steps table picked a single step's "P0" instead of the P30.00 total,
+    or took a fee from a different service.
+    """
+
+    parts = []
+
+    for table in tables:
+        header = [h.lower() for h in table["header"]]
+
+        # "Who may avail" from the label/value table
+        if not table["header"]:
+            for r in table["rows"]:
+                if r and "avail" in r[0].lower() and len(r) > 1 and r[1]:
+                    parts.append(f"Who may avail: {r[1]}")
+
+        for row in table["rows"]:
+            if not any(v.strip().upper() == "TOTAL" for v in row):
+                continue
+            for h, v in zip(table["header"], row):
+                if not v or v.strip().upper() == "TOTAL":
+                    continue
+                label = re.sub(r"\s+", " ", h).strip().lower()
+                if "fee" in label:
+                    free = re.fullmatch(r"₱?\s*0(\.0+)?", v.strip())
+                    parts.append(f"Total fee: {v}" + (" (no fee)" if free else ""))
+                elif "time" in label:
+                    parts.append(f"Total processing time: {v}")
+
+        if header and "requirement" in header[0]:
+            reqs = [r[0] for r in table["rows"] if r and r[0]]
+            if reqs:
+                parts.append("Requirements: " + "; ".join(reqs))
+
+    if not any(p.startswith("Total fee") for p in parts):
+        return ""
+
+    return "KEY FACTS OF THIS SERVICE:\n" + "\n".join(f"- {p}" for p in parts)
+
+
 def load_pdf(file_path: Path, base_meta: dict) -> list[Document]:
     """
     Load a PDF into Documents.
@@ -532,6 +692,30 @@ def load_pdf(file_path: Path, base_meta: dict) -> list[Document]:
         )
 
     full_text = "\n\n".join(text for _, text in text_blocks if text.strip())
+
+    # A short PDF that describes ONE service (each Citizen's Charter page)
+    # stays as ONE chunk: description, who may avail, requirements, steps
+    # and total together. Split into pieces, the requirement tables of
+    # different services look almost the same, and the LLM mixed them up
+    # (clearance requirements answered with the business clearance list).
+    table_docs = docs
+    summary = service_summary(tables) if pdfplumber is not None else ""
+    shown = [summary, full_text] + [
+        f"[{d.metadata['section']}]\n"
+        + (d.metadata.get("display_content") or d.page_content)
+        for d in table_docs
+    ]
+    embedded = [summary, full_text] + [d.page_content for d in table_docs]
+
+    if table_docs and len("\n\n".join(shown)) <= DOC_WHOLE_MAX:
+        return [Document(
+            page_content="\n\n".join(t for t in embedded if t.strip()),
+            metadata={
+                **base_meta,
+                "content_type": "document",
+                "display_content": "\n\n".join(t for t in shown if t.strip()),
+            },
+        )]
 
     if full_text.strip():
         docs.append(Document(
@@ -638,8 +822,9 @@ for doc in raw_docs:
 
     source = doc.metadata.get("source", "")
 
-    # PDF tables are already split row-by-row into chunk-sized pieces
-    if doc.metadata.get("content_type", "").startswith("table"):
+    # PDF tables are already split row-by-row into chunk-sized pieces,
+    # and a whole short PDF is deliberately one chunk
+    if doc.metadata.get("content_type", "").startswith(("table", "document")):
         chunks.append(doc)
 
     # Special handling for Katarungang Pambarangay
@@ -825,6 +1010,12 @@ QUERY_TERMS = [
     (r"kgd|konsehal|councilou?r", "Barangay Kagawad (Councilor)"),
     (r"od", "Officer of the Day"),
     (r"ctc|cedula", "Community Tax Certificate (CTC)"),
+    (r"indigency|indigent|low[\s-]income|mahirap",
+     "Barangay Certificate of Low Income (Certificate of Indigency)"),
+    (r"pots?|kaldero|kalderos|caldero", "Caldero (cooking pot)"),
+    (r"chairs?|monobloc|monoblock|upuan", "Monoblock chairs"),
+    (r"garbage|basura", "garbage fee collection"),
+    (r"residency|resident certificate", "Barangay Certificate of Residency"),
     (r"ingat[\s-]?yaman", "Barangay Treasurer"),
     (r"kalihim", "Barangay Secretary"),
     (r"kp|lupon", "Katarungang Pambarangay"),
@@ -912,7 +1103,8 @@ llm = ChatOllama(
     model=LLM_MODEL,
     temperature=0,
     num_ctx=LLM_NUM_CTX,
-    num_predict=1024
+    num_predict=1024,
+    **LLM_GPU_OPTIONS,
 )
 
 print("Ollama connected successfully.")
@@ -926,14 +1118,21 @@ def build_context(
     retrieved_docs: list[Document]
 ) -> str:
 
+    """
+    The best-matching record is placed LAST, right before the question,
+    and labelled as the most relevant one. A small LLM pays most
+    attention to the end of the context; with the best record first it
+    sometimes took a fee from a similar service further down.
+    """
+
     context_parts = []
+    count = len(retrieved_docs)
 
-    for index, doc in enumerate(retrieved_docs, start=1):
+    # retrieved_docs is sorted best first -> show it best last
+    for index, doc in reversed(list(enumerate(retrieved_docs, start=1))):
 
-        source = doc.metadata.get(
-            "source",
-            "Unknown source"
-        )
+        source = doc.metadata.get("source", "Unknown source")
+        title = doc.metadata.get("title", source)
 
         # Table rows are embedded as one line but shown to the LLM
         # as one field per line (easier for a small model to read)
@@ -941,12 +1140,16 @@ def build_context(
             doc.metadata.get("display_content") or doc.page_content
         ).strip()
 
+        label = (
+            "MOST RELEVANT RECORD" if index == 1
+            else f"Other record {count - index + 1}"
+        )
+
         context_parts.append(
             f"""
-[Retrieved Chunk {index}]
+[{label}: {title}]
 Source: {source}
 
-Content:
 {content}
 """
         )
@@ -1073,6 +1276,20 @@ STRICT ANSWERING RULES:
      that the service is free.
    - Only use the missing-information response when
      the resident specifically asks about fees.
+   - In a steps table, the "TOTAL" record gives the total
+     fee and total processing time of that service. When
+     asked about the fee, give the total and, if the steps
+     show it, what it is made of (e.g. "P130.00: P100.00
+     certification fee + P30.00 documentary stamp").
+   - "P0" / "P0.00" for the TOTAL means the service is free.
+     "P0.00 (no fee)" is a real answer: say the service is
+     free. Never take a fee from a DIFFERENT service's
+     document instead (e.g. never answer a Business Clearance
+     question with the Barangay Clearance fee).
+   - Each one-service document starts with "KEY FACTS OF
+     THIS SERVICE". Use its total fee, requirements and who
+     may avail for that service only. Answer in your own
+     sentences; do not copy the "KEY FACTS" heading.
 
 10. HEALTH-RELATED QUESTIONS
 
@@ -1104,8 +1321,10 @@ STRICT ANSWERING RULES:
     - Never substitute information from one service
       with information from another service.
 
-    - Barangay Certificate, Barangay Clearance, and
-      Barangay Business Clearance are separate services.
+    - Barangay Certificate of Residency, Barangay Clearance
+      and Certification, Barangay Business Clearance, and
+      Barangay Certificate of Low Income are separate
+      services, each with its own document.
 
     - Never combine their fees, requirements, or procedures.
 
@@ -1246,6 +1465,8 @@ RESIDENT QUESTION:
 
 {query}
 {terms}
+Start with the MOST RELEVANT RECORD. Use other records only if the
+question needs them, and never mix up facts of different services.
 Answer using only the records above. If you can answer, do not
 add "I could not find this information" anywhere in your answer.
 
@@ -1256,7 +1477,19 @@ ANSWER:"""
         ("human", user_message),
     ])
 
+    # Token counts / speed reported by Ollama (used by the test script)
+    meta = getattr(response, "response_metadata", {}) or {}
+    LAST_LLM_STATS.clear()
+    LAST_LLM_STATS.update({
+        "prompt_tokens": meta.get("prompt_eval_count"),
+        "answer_tokens": meta.get("eval_count"),
+        "answer_seconds": (meta.get("eval_duration") or 0) / 1e9,
+    })
+
     return clean_answer(response.content)
+
+
+LAST_LLM_STATS: dict = {}
 
 
 # The fixed "nothing found" sentence the prompt tells the LLM to use
@@ -1347,6 +1580,7 @@ rewriter_llm = ChatOllama(
     temperature=0,
     num_ctx=LLM_NUM_CTX,
     num_predict=80,
+    **LLM_GPU_OPTIONS,
 )
 
 REWRITE_PROMPT = """You rewrite a resident's follow-up question into ONE complete,
