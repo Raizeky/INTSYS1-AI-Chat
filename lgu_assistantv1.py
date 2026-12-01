@@ -1,8 +1,22 @@
 import re
 import random
+import logging
 from pathlib import Path
 
 import numpy as np
+
+try:
+    import pdfplumber            # table-aware PDF reader (preferred)
+except ImportError:
+    pdfplumber = None
+
+try:
+    from pypdf import PdfReader  # plain-text fallback
+except ImportError:
+    PdfReader = None
+
+# pdfplumber/pdfminer print harmless font warnings for some PDFs
+logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -16,16 +30,39 @@ from langchain_ollama import ChatOllama
 
 KB_DIR = Path(__file__).parent / "barangay-rag-knowledge-base"
 
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+# bge-small found the right chunk for more test questions than
+# all-MiniLM-L6-v2 (e.g. "telephone number" -> "Tel No.") at a similar size.
+EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+
+# BGE models are trained to see this instruction in front of the query
+# (not in front of the documents)
+EMBED_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 LLM_MODEL = "gemma3:4b"
 
 CHUNK_SIZE = 700
 CHUNK_OVERLAP = 100
 TOP_K = 5
 
+# Text chunks shorter than this (e.g. a lone heading) are merged
+# into the next chunk of the same file
+MIN_CHUNK_CHARS = 200
+
+# Context window for the LLM. The system prompt alone is ~2,500 tokens,
+# so 4096 made Ollama silently cut off the start of the prompt (the rules).
+LLM_NUM_CTX = 8192
+
+# Print every retrieved chunk (useful while testing the knowledge base)
+SHOW_RETRIEVED_CHUNKS = True
+
 # If the best chunk scores below this, the question is probably off-topic.
 # Tune by testing a few off-topic queries and watching the printed scores.
-MIN_SIMILARITY = 0.20
+# With bge-small: clear off-topic questions score ~0.37-0.45, but some real
+# barangay questions score as low as 0.51 ("rental of a wok"), and chatty
+# off-topic ones up to ~0.53. No single cutoff separates them perfectly, so
+# this only blocks the obvious cases; the LLM (rule 8) handles the rest.
+# Wrongly refusing a real question is worse than one extra LLM call.
+# Re-check this whenever you change EMBEDDING_MODEL.
+MIN_SIMILARITY = 0.45
 
 # Messages longer than this are treated as real questions, not small talk
 SMALL_TALK_MAX_WORDS = 7
@@ -125,6 +162,390 @@ def handle_small_talk(query: str) -> str | None:
 # 1. LOAD KNOWLEDGE BASE
 # ============================================================
 
+TEXT_EXTENSIONS = {".txt", ".md", ""}
+PDF_EXTENSIONS = {".pdf"}
+
+# Footer lines repeated on every PDF page add noise to the chunks
+PDF_FOOTER_PATTERN = re.compile(r"page\s+\d+\s+of\s+\d+", re.IGNORECASE)
+
+
+def make_doc_title(file_path: Path) -> str:
+    """
+    Turn a file name into a readable document title, e.g.
+    '05_Use_of_BarangayFacility_Properties' -> 'Use of Barangay Facility Properties'
+    'Imelda Village ... Schedule_v1.pdf'   -> 'Imelda Village ... Schedule'
+    """
+
+    title = file_path.stem
+    title = re.sub(r"^\d+[_\s-]*", "", title)            # leading number
+    title = re.sub(r"[_\s-]*v\d+$", "", title, flags=re.I)  # version suffix
+    title = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", title)   # camelCase
+    title = re.sub(r"[_\s]+", " ", title)
+    return title.strip()
+
+
+def clean_cell(cell: str | None) -> str:
+    """
+    Join the wrapped lines of one PDF table cell.
+
+    - A cell where every line is UPPERCASE (e.g. a list of names in the
+      Officer of the Day column) is a list, so its lines join with '; '.
+    - Any other cell is one sentence that wrapped, so lines join with a space.
+    """
+
+    if not cell:
+        return ""
+
+    lines = [ln.strip() for ln in cell.split("\n") if ln.strip()]
+
+    if len(lines) > 1 and all(ln == ln.upper() for ln in lines):
+        return "; ".join(lines)
+
+    text = ""
+    for ln in lines:
+        if text.endswith("-"):          # word broken with a hyphen
+            text += ln
+        elif text:
+            text += " " + ln
+        else:
+            text = ln
+    return text
+
+
+def find_table_title(page, table_top: float, min_top: float) -> str:
+    """
+    The title of a table is the block of text lines sitting directly
+    above it (within 40pt, lines no more than 10pt apart).
+    """
+
+    lines = [
+        ln for ln in page.extract_text_lines()
+        if min_top <= ln["top"] and ln["bottom"] <= table_top
+    ]
+
+    title_lines = []
+    limit = table_top
+
+    for ln in reversed(lines):
+        gap = limit - ln["bottom"]
+        if gap > (40 if not title_lines else 10):
+            break
+        title_lines.insert(0, ln["text"].strip())
+        limit = ln["top"]
+
+    return " ".join(title_lines)
+
+
+def extract_pdf_tables_and_text(file_path: Path):
+    """
+    Returns (tables, text_blocks) from a PDF.
+
+    tables      -> list of {"title", "header", "rows", "pages"}
+                   (a table continued on the next page is merged into one)
+    text_blocks -> list of (page_number, text) for text outside the tables
+    """
+
+    tables = []
+    text_blocks = []
+
+    with pdfplumber.open(file_path) as pdf:
+
+        for page_no, page in enumerate(pdf.pages, start=1):
+
+            found = page.find_tables()
+            bboxes = [t.bbox for t in found]
+            prev_bottom = 0
+
+            for table in found:
+
+                rows = [
+                    [clean_cell(c) for c in row]
+                    for row in table.extract()
+                ]
+                rows = [r for r in rows if any(r)]
+
+                if not rows:
+                    continue
+
+                title = find_table_title(page, table.bbox[1], prev_bottom)
+                prev_bottom = table.bbox[3]
+                last = tables[-1] if tables else None
+
+                same_shape = last and len(last["header"]) == len(rows[0])
+                repeats_header = same_shape and [
+                    c.lower() for c in rows[0]
+                ] == [c.lower() for c in last["header"]]
+
+                if same_shape and (repeats_header or not title):
+                    # Continuation of the previous table on a new page
+                    last["rows"].extend(rows[1:] if repeats_header else rows)
+                    last["pages"].append(page_no)
+                    continue
+
+                tables.append({
+                    "title": title,
+                    "header": rows[0],
+                    "rows": rows[1:],
+                    "pages": [page_no],
+                })
+
+            # Text that is not inside any table
+            def outside_tables(obj, boxes=bboxes):
+                return not any(
+                    b[0] <= obj["x0"] and obj["x1"] <= b[2]
+                    and b[1] <= obj["top"] and obj["bottom"] <= b[3]
+                    for b in boxes
+                )
+
+            text = page.filter(outside_tables).extract_text() or ""
+            # "Street • Tel No. • Email" -> one item per line
+            text = re.sub(r"\s*•\s*", "\n", text)
+            text = "\n".join(
+                ln for ln in text.splitlines()
+                if ln.strip() and not PDF_FOOTER_PATTERN.search(ln)
+            )
+
+            if text:
+                text_blocks.append((page_no, text))
+
+    return tables, text_blocks
+
+
+# Barangay titles are abbreviated in the records ("PB. Santos F. Casuga").
+# Residents ask "who is the Punong Barangay / captain?", which never matches
+# "PB." in the embedding space, so the full position is added to the row.
+POSITION_TITLES = [
+    (r"PB\.?", "Punong Barangay (Barangay Captain / Chairman)"),
+    (r"KGD\.?|KAGAWAD", "Barangay Kagawad (Councilor)"),
+    # The PDF only says "SK." - it does not say "Chairperson", so
+    # neither do we
+    (r"SK\.?", "Sangguniang Kabataan (SK) official, youth representative"),
+    (r"TREASURER", "Barangay Treasurer"),
+    (r"SECRETARY", "Barangay Secretary"),
+]
+
+
+def position_of(name: str) -> str | None:
+    for pattern, position in POSITION_TITLES:
+        if re.match(rf"^({pattern})(\s|$)", name.strip(), flags=re.I):
+            return position
+    return None
+
+
+def reverse_list_view(table: dict, header: list[str]) -> list[str]:
+    """
+    For a table like  DAY | OFFICER OF THE DAY (list of names)
+    build the reverse view:  NAME -> every DAY the name appears on.
+
+    A small LLM often misses or adds a day when it has to scan every
+    row itself; with this view "when is X on duty?" is a direct lookup.
+    The text is built only from the table, nothing is added.
+    """
+
+    if len(header) < 2:
+        return []
+
+    lookup = {}   # normalized name -> (display name, [row keys])
+    row_names = {}  # row key (e.g. MONDAY) -> every name in that row
+
+    for row in table["rows"]:
+        if len(row) < 2 or not row[0] or "; " not in row[1]:
+            continue
+        row_names[row[0]] = row[1].split("; ")
+        for name in row_names[row[0]]:
+            key = re.sub(r"[^\w]", "", name).lower()
+            display, keys = lookup.setdefault(key, (name, []))
+            keys.append(row[0])
+
+    # One short chunk per name, so a question about one person retrieves
+    # exactly that person's line. Each day also names everyone else on
+    # it: when this chunk is retrieved for "who is on duty on Monday?",
+    # the LLM still sees every Monday officer, not just this one.
+    lines = []
+    for display, keys in lookup.values():
+        parts = []
+        for k in keys:
+            others = [n for n in row_names[k] if n != display]
+            parts.append(f"{k} (together with {', '.join(others)})"
+                         if others else k)
+        lines.append(
+            f"{display} is listed as {header[1]} on {len(keys)} "
+            f"{header[0].lower()}(s) only: {' and '.join(parts)}. "
+            f"{display} is not listed on any other {header[0].lower()}."
+        )
+    return lines
+
+
+def table_to_documents(table: dict, base_meta: dict) -> list[Document]:
+    """
+    Turn one table into chunk-sized Documents.
+
+    Every row becomes one self-describing line, e.g.
+      'Barangay Officials: KGD. Cecilia M. Dilan | Committee: Sanitation ...'
+    so a chunk never loses which column a value came from.
+    Rows are grouped up to CHUNK_SIZE, and a row is never cut in half.
+    An extra 'list of all entries' chunk answers questions such as
+    "who are the barangay officials?" that need every row at once.
+    """
+
+    header = [h.title() if h else f"Column {i + 1}"
+              for i, h in enumerate(table["header"])]
+    title = table["title"] or "Table"
+    pages = ", ".join(str(p) for p in table["pages"])
+
+    row_lines = []
+    row_display = {}   # embedded row text -> text shown to the LLM
+
+    for row in table["rows"]:
+
+        if any("; " in v for v in row[1:]):
+            # Row with a list cell (e.g. a day and its officers): write it
+            # as a numbered block that repeats the row key. A small LLM
+            # copies from neighbouring rows when they sit on one line each.
+            key = row[0]
+            parts = [f"{header[0]}: {key}"]
+            for h, v in zip(header[1:], row[1:]):
+                if not v:
+                    continue
+                items = v.split("; ")
+                if len(items) > 1:
+                    parts.append(f"{h} on {key} ({len(items)} names):")
+                    parts += [f"  {n}. {item}" for n, item in enumerate(items, 1)]
+                else:
+                    parts.append(f"{h} on {key}: {v}")
+            row_lines.append("\n".join(parts) + "\n")
+            continue
+
+        # "Column: value | Column: value" on one line. (One field per line
+        # was tried: it ranked the right official first less often.)
+        # The LLM, however, reads one field per line (see row_display):
+        # with "a | b | c" it copied the row into answers and mixed up
+        # Committee and Main Responsibility.
+        fields = [f"{h}: {v}" for h, v in zip(header, row) if v]
+        position = position_of(row[0]) if row and row[0] else None
+        if position:
+            fields.append(f"Position: {position}")
+        row_lines.append(" | ".join(fields))
+        row_display[row_lines[-1]] = "\n".join(fields)
+
+    meta = {
+        **base_meta,
+        "section": title,
+        "content_type": "table",
+        "page": pages,
+    }
+
+    def shown(line):
+        return row_display.get(line, line).strip()
+
+    # A small plain table stays together in one chunk
+    if len("\n".join(row_lines)) <= CHUNK_SIZE:
+        return [Document(
+            page_content="\n".join(row_lines),
+            metadata={**meta,
+                      "display_content": "\n\n".join(shown(l) for l in row_lines)},
+        )]
+
+    # A bigger table gets one chunk per row. Grouping several rows into
+    # one chunk blurs the embedding, and the row the question is about
+    # (e.g. "who handles roads and drainage?" or "who is on duty on
+    # Friday?") stops being retrieved, or the LLM copies a neighbour row.
+    docs = [
+        Document(
+            page_content=line.strip(),
+            metadata={**meta, "display_content": shown(line)},
+        )
+        for line in row_lines
+    ]
+
+    # Table of lists (e.g. day -> officers): add the name -> days view,
+    # which also serves as the "complete list" for this table
+    reverse = reverse_list_view(table, header)
+
+    if reverse:
+        docs.extend(
+            Document(
+                page_content=line,
+                metadata={**meta, "content_type": "table_reverse"},
+            )
+            for line in reverse
+        )
+
+    # Summary of the first two columns (e.g. every official + committee)
+    elif len(docs) > 1:
+        entries = []
+        for row in table["rows"]:
+            if not row or not row[0]:
+                continue
+            entry = row[0]
+            if len(row) > 1 and row[1]:
+                entry += f" ({row[1]})"
+            position = position_of(row[0])
+            if position:
+                entry += f" - {position.split(' (')[0]}"
+            entries.append(entry)
+        summary = (
+            f"Complete list of all {len(entries)} entries "
+            f"({header[0]}"
+            + (f" and {header[1]}" if len(header) > 1 else "")
+            + "):\n" + "\n".join(f"- {e}" for e in entries)
+        )
+        docs.append(Document(
+            page_content=summary,
+            metadata={**meta, "content_type": "table_summary"},
+        ))
+
+    return docs
+
+
+def load_pdf(file_path: Path, base_meta: dict) -> list[Document]:
+    """
+    Load a PDF into Documents.
+    Tables become row-based chunks; the rest of the text is normal text.
+    """
+
+    docs = []
+
+    if pdfplumber is not None:
+
+        tables, text_blocks = extract_pdf_tables_and_text(file_path)
+
+        for table in tables:
+            docs.extend(table_to_documents(table, base_meta))
+
+        print(f"  -> {len(tables)} table(s), "
+              f"{len(text_blocks)} page(s) with text")
+
+    elif PdfReader is not None:
+
+        print("  (pdfplumber not installed: tables will be read as plain "
+              "text. Install it with: pip install pdfplumber)")
+        reader = PdfReader(str(file_path))
+        text_blocks = [
+            (i, page.extract_text() or "")
+            for i, page in enumerate(reader.pages, start=1)
+        ]
+
+    else:
+        raise ImportError(
+            "Reading PDFs needs pdfplumber (pip install pdfplumber)"
+        )
+
+    full_text = "\n\n".join(text for _, text in text_blocks if text.strip())
+
+    if full_text.strip():
+        docs.append(Document(
+            page_content=full_text,
+            metadata={**base_meta, "content_type": "text"},
+        ))
+
+    if not docs:
+        print(f"  WARNING: no text found in {file_path.name}. It may be a "
+              "scanned image PDF, which needs OCR before it can be used.")
+
+    return docs
+
+
 def load_knowledge_base(kb_folder: Path) -> list[Document]:
 
     if not kb_folder.exists():
@@ -134,42 +555,48 @@ def load_knowledge_base(kb_folder: Path) -> list[Document]:
 
     docs = []
 
-    supported_extensions = {".txt", ".md", ""}
-
     for file_path in sorted(kb_folder.rglob("*")):
 
         if not file_path.is_file():
             continue
 
-        if file_path.suffix.lower() not in supported_extensions:
+        suffix = file_path.suffix.lower()
+
+        if suffix not in TEXT_EXTENSIONS | PDF_EXTENSIONS:
+            print(f"Skipping unsupported file: {file_path.name}")
             continue
 
+        rel_source = str(file_path.relative_to(kb_folder))
+
+        base_meta = {
+            "source": rel_source,
+            "filename": file_path.name,
+            "title": make_doc_title(file_path),
+        }
+
         try:
-            content = file_path.read_text(
-                encoding="utf-8"
-            ).strip()
+
+            if suffix in PDF_EXTENSIONS:
+                print(f"Loading PDF: {rel_source}")
+                docs.extend(load_pdf(file_path, base_meta))
+                continue
+
+            content = file_path.read_text(encoding="utf-8").strip()
 
             if not content:
                 print(f"Skipping empty file: {file_path.name}")
                 continue
 
-            rel_source = str(
-                file_path.relative_to(kb_folder)
-            )
-
             docs.append(
                 Document(
                     page_content=content,
-                    metadata={
-                        "source": rel_source,
-                        "filename": file_path.name
-                    }
+                    metadata={**base_meta, "content_type": "text"}
                 )
             )
 
             print(f"Loaded: {rel_source}")
 
-        except (UnicodeDecodeError, OSError) as e:
+        except Exception as e:
             print(f"Could not read {file_path}: {e}")
 
     return docs
@@ -188,7 +615,9 @@ if not raw_docs:
         f"No readable text files found in {KB_DIR}"
     )
 
-print(f"\nTotal documents loaded: {len(raw_docs)}")
+loaded_files = sorted({d.metadata["source"] for d in raw_docs})
+
+print(f"\nTotal files loaded: {len(loaded_files)}")
 
 
 # ============================================================
@@ -209,8 +638,12 @@ for doc in raw_docs:
 
     source = doc.metadata.get("source", "")
 
+    # PDF tables are already split row-by-row into chunk-sized pieces
+    if doc.metadata.get("content_type", "").startswith("table"):
+        chunks.append(doc)
+
     # Special handling for Katarungang Pambarangay
-    if "09_Katarungang_Pambarangay" in source:
+    elif "09_Katarungang_Pambarangay" in source:
 
         # Identify the main service headings
         pattern = r"(?=^[ \t]*[A-D]\.\s+)"
@@ -255,6 +688,71 @@ if not chunks:
     raise ValueError(
         "No document chunks were generated."
     )
+
+
+def add_chunk_header(chunk: Document) -> Document:
+    """
+    Put the document title (and table/section name) at the top of
+    every chunk. A chunk cut from the middle of a file, e.g. one that
+    only says "REQUIREMENTS: Valid ID ...", otherwise has no way to
+    tell the embedding model or the LLM which service it belongs to.
+    """
+
+    meta = chunk.metadata
+    header = f"Document: {meta.get('title', meta.get('source', ''))}"
+
+    if meta.get("section"):
+        header += f"\nSection: {meta['section']}"
+
+    new_meta = dict(meta)
+    if meta.get("display_content"):
+        new_meta["display_content"] = f"{header}\n\n{meta['display_content']}"
+
+    return Document(
+        page_content=f"{header}\n\n{chunk.page_content.strip()}",
+        metadata=new_meta,
+    )
+
+
+def merge_tiny_chunks(chunk_list: list[Document]) -> list[Document]:
+    """
+    The splitter sometimes leaves a heading alone in its own chunk
+    (e.g. just "BARANGAY HEALTH SERVICES"). Tiny chunks like that score
+    high on almost every question and push the real answer out of the
+    top results, so glue each one onto the next chunk of the same file.
+    """
+
+    merged = []
+    carry = None
+
+    for chunk in chunk_list:
+
+        if carry is not None:
+            if carry.metadata.get("source") == chunk.metadata.get("source") \
+                    and chunk.metadata.get("content_type") == "text":
+                chunk = Document(
+                    page_content=carry.page_content + "\n\n" + chunk.page_content,
+                    metadata=chunk.metadata,
+                )
+            else:
+                merged.append(carry)
+            carry = None
+
+        if chunk.metadata.get("content_type") == "text" \
+                and len(chunk.page_content.strip()) < MIN_CHUNK_CHARS:
+            carry = chunk
+            continue
+
+        merged.append(chunk)
+
+    if carry is not None:
+        merged.append(carry)
+
+    return merged
+
+
+chunks = merge_tiny_chunks(chunks)
+chunks = [add_chunk_header(c) for c in chunks]
 
 print(f"Total chunks generated: {len(chunks)}")
 
@@ -317,16 +815,52 @@ def remove_duplicate_chunks(docs):
 # 6. RETRIEVE TOP-K RELEVANT DOCUMENTS
 # ============================================================
 
+# Short local terms residents type ("sk", "kap", "od", "cedula") carry
+# almost no meaning for the embedding model, so the right chunk is missed.
+# Each match adds the full term to the text that gets embedded.
+# This is query preprocessing only: retrieval is still one vector search.
+QUERY_TERMS = [
+    (r"sk", "Sangguniang Kabataan (SK) official, youth representative"),
+    (r"pb|kap|kapitan|captain", "Punong Barangay (Barangay Captain)"),
+    (r"kgd|konsehal|councilou?r", "Barangay Kagawad (Councilor)"),
+    (r"od", "Officer of the Day"),
+    (r"ctc|cedula", "Community Tax Certificate (CTC)"),
+    (r"ingat[\s-]?yaman", "Barangay Treasurer"),
+    (r"kalihim", "Barangay Secretary"),
+    (r"kp|lupon", "Katarungang Pambarangay"),
+    (r"bpo", "Barangay Protection Order"),
+    (r"cfa", "Certification to File Action (CFA)"),
+    (r"cba", "Certification to Bar Action (CBA)"),
+    (r"cbc", "Certificate to Bar Counter-Claim (CBC)"),
+]
+
+
+def query_term_notes(query: str) -> list[str]:
+    """Full meanings of the short terms found in the question."""
+    text = query.lower()
+    return [
+        meaning for pattern, meaning in QUERY_TERMS
+        if re.search(rf"\b({pattern})\b", text)
+    ]
+
+
+def expand_query(query: str) -> str:
+    notes = query_term_notes(query)
+    return f"{query} ({'; '.join(notes)})" if notes else query
+
+
 def retrieve_top_k(
     query: str,
     k: int = TOP_K
 ) -> list[Document]:
 
+    query = expand_query(query)
+
     if not query.strip():
         return []
 
     q_vec = np.array(
-        embeddings.embed_query(query),
+        embeddings.embed_query(EMBED_QUERY_PREFIX + query),
         dtype=np.float32
     )
 
@@ -377,7 +911,7 @@ print("\nConnecting to Ollama...")
 llm = ChatOllama(
     model=LLM_MODEL,
     temperature=0,
-    num_ctx=4096,
+    num_ctx=LLM_NUM_CTX,
     num_predict=1024
 )
 
@@ -401,7 +935,11 @@ def build_context(
             "Unknown source"
         )
 
-        content = doc.page_content.strip()
+        # Table rows are embedded as one line but shown to the LLM
+        # as one field per line (easier for a small model to read)
+        content = (
+            doc.metadata.get("display_content") or doc.page_content
+        ).strip()
 
         context_parts.append(
             f"""
@@ -427,7 +965,7 @@ def generate_answer(
 
     context = build_context(retrieved_docs)
 
-    prompt = f"""
+    system_prompt = """
 You are a Barangay Services and Ordinance Information Assistant.
 
 Your responsibility is to answer residents' questions
@@ -457,8 +995,9 @@ STRICT ANSWERING RULES:
      "I could not find this information in the current
      barangay knowledge base."
 
-   - NEVER append the missing-information statement
-     after successfully answering the question.
+   - Use that sentence ONLY when it is your ENTIRE answer.
+     If you gave any answer at all, NEVER add it at the
+     beginning, middle, or end.
    - Do not say information is missing if it is already
      explicitly stated in the records.
 
@@ -471,6 +1010,15 @@ STRICT ANSWERING RULES:
    - Office schedules
    - Procedures
    - Government policies
+
+   Keep abbreviations and unclear terms exactly as written
+   in the records (for example "REL business"). Never guess
+   or explain what an abbreviation means unless the records
+   explain it.
+
+   Keep who does each step exactly as written. For example,
+   if a step says the Punong Barangay signs and the applicant
+   pays the Treasurer, do not say the Punong Barangay pays.
 
 4. ANSWER THE ACTUAL QUESTION
 
@@ -651,26 +1199,278 @@ STRICT ANSWERING RULES:
     the retrieved knowledge, state that the information
     could not be found.
 
+17. OFFICIALS, SCHEDULES, AND CONTACT DETAILS
 
-KNOWLEDGE BASE RECORDS:
+    - Copy names, titles (PB., KGD., SK., Treasurer,
+      Secretary), committees, days, times, addresses,
+      phone numbers, and email addresses EXACTLY as
+      written in the records. Never shorten, guess, or
+      correct a name or number.
+    - Table records list one row (one official or one day)
+      as "Column: value" lines. Every value in the same
+      record belongs to the same official or day. Never
+      move a value to a different official or day.
+      "Committee" and "Main Responsibility" are different
+      fields: answer with the one that was asked.
+    - Answer in normal sentences. Do not copy the
+      "Column: value" lines into your answer. Example:
+      "The Barangay Secretary is Secretary Mary Ann P. Pelayo
+      (Secretariat). Main responsibility: records, minutes,
+      correspondence and documentation."
+    - When asked about ONE official or position, answer
+      about that one only. Ignore the other officials in
+      the records.
+    - For "who is on duty on <day>" questions, list every
+      official on that day's line, and no one else.
+      When a record says "(3 names)", your answer must give
+      all 3 names, even if the question says "who is".
+    - For "when is <official> on duty" questions, check
+      every day's line and list all days where that
+      official appears.
+    - If a day, official, or committee does not appear in
+      the records, say it is not in the knowledge base.
+      Do not assume the office is closed or open.
+"""
+
+    notes = query_term_notes(query)
+    terms = (
+        "\n(Terms in the question: " + "; ".join(notes) + ")\n"
+        if notes else ""
+    )
+
+    user_message = f"""KNOWLEDGE BASE RECORDS:
 
 {context}
 
 RESIDENT QUESTION:
 
 {query}
+{terms}
+Answer using only the records above. If you can answer, do not
+add "I could not find this information" anywhere in your answer.
 
-ANSWER:
-"""
+ANSWER:"""
 
-    response = llm.invoke(prompt)
+    response = llm.invoke([
+        ("system", system_prompt),
+        ("human", user_message),
+    ])
 
-    return response.content.strip()
+    return clean_answer(response.content)
+
+
+# The fixed "nothing found" sentence the prompt tells the LLM to use
+NOT_FOUND_MESSAGE = (
+    "I could not find this information in the current "
+    "barangay knowledge base."
+)
+
+NOT_FOUND_PATTERN = re.compile(
+    r"\**\s*I\s+(?:could\s+not|couldn['’]t|cannot|can['’]t)\s+find\s+"
+    r"(?:this|that|the|any)?\s*information\s+in\s+the\s+(?:current\s+)?"
+    r"barangay\s+knowledge\s+base\.?\s*\**",
+    re.IGNORECASE,
+)
+
+# Answers with fewer letters/digits than this (after removing the
+# sentence) are not considered a real answer
+MIN_REAL_ANSWER_CHARS = 30
+
+
+def clean_answer(answer: str) -> str:
+    """
+    Small models often answer the question correctly and then add
+    "I could not find this information..." at the end anyway, which
+    makes a correct answer look like a failure.
+
+    - If the answer has real content, the stray sentence is removed.
+    - If the sentence is all there is, it is kept (nothing was found).
+
+    This only removes the fixed sentence; it never changes facts.
+    Partial answers that say which detail is missing use other wording
+    (e.g. "the exact fee is not specified") and are left untouched.
+    """
+
+    answer = answer.strip()
+
+    if not NOT_FOUND_PATTERN.search(answer):
+        return answer
+
+    remaining = NOT_FOUND_PATTERN.sub("", answer)
+    # drop separator lines ("---", "***") left behind
+    remaining = re.sub(r"(?m)^\s*([-*_=]\s*){3,}$", "", remaining)
+    remaining = re.sub(r"\n{3,}", "\n\n", remaining).strip()
+
+    if len(re.sub(r"\W", "", remaining)) >= MIN_REAL_ANSWER_CHARS:
+        return remaining
+
+    return NOT_FOUND_MESSAGE
 
 
 # ============================================================
 # 10. INTERACTIVE RAG CHAT
 # ============================================================
+
+# ============================================================
+# 9b. FOLLOW-UP QUESTIONS
+# ============================================================
+#
+# Retrieval only sees the current question, so a follow-up such as
+# "what is her committee?" or "how about Friday?" has nothing to search
+# for. Before retrieval, a follow-up is rewritten into a complete
+# question using the previous turns, e.g.
+#     "what is her committee?"
+#  -> "What is the committee of Barangay Secretary Mary Ann P. Pelayo?"
+# The rewritten question then goes through the normal pipeline
+# (one vector search -> answer), so this is still pure RAG.
+
+# How many previous question/answer pairs to remember
+HISTORY_TURNS = 3
+
+# Words that point back to an earlier question
+FOLLOW_UP_PATTERN = re.compile(
+    r"\b(he|she|him|her|his|hers|they|them|their|it|its|that|this|"
+    r"those|these|there|same|siya|niya|nito|iyan|yan|iyon|yun|doon|dun)\b"
+    r"|^\s*(and|also|so|then|how about|what about|what if|at|paano naman|"
+    r"eh|e)\b",
+    re.IGNORECASE,
+)
+
+# Short questions ("what are the requirements?", "how about Friday?")
+# are usually follow-ups too
+FOLLOW_UP_MAX_WORDS = 6
+
+RESET_COMMANDS = {"new", "reset", "clear", "new topic"}
+
+rewriter_llm = ChatOllama(
+    model=LLM_MODEL,
+    temperature=0,
+    num_ctx=LLM_NUM_CTX,
+    num_predict=80,
+)
+
+REWRITE_PROMPT = """You rewrite a resident's follow-up question into ONE complete,
+stand-alone question about barangay services, officials or ordinances.
+
+Rules:
+- Replace words like he, she, it, that, there, "how about", "what about"
+  with the exact person, service, day or document from the conversation.
+- Keep the resident's intent. Do not answer the question.
+- Do not add details that are not in the conversation or the question.
+- "what about X?" / "how about X?" means: ask the SAME kind of question
+  as the previous one, but about X.
+- If the question is already complete on its own, or it starts a new
+  topic, return it unchanged.
+- Output ONLY the rewritten question. No explanation, no quotes.
+
+Examples:
+
+Conversation:
+Resident: Who is the barangay secretary?
+Assistant: The Barangay Secretary is Secretary Mary Ann P. Pelayo (Secretariat).
+Follow-up: what is her main responsibility?
+Rewritten: What is the main responsibility of Barangay Secretary Mary Ann P. Pelayo?
+
+Conversation:
+Resident: Who is the barangay secretary?
+Assistant: The Barangay Secretary is Secretary Mary Ann P. Pelayo (Secretariat).
+Follow-up: what about the treasurer?
+Rewritten: Who is the barangay treasurer?
+
+Conversation:
+Resident: How much is the barangay clearance fee?
+Assistant: The barangay clearance fee is P100.00.
+Follow-up: what are the requirements?
+Rewritten: What are the requirements for a barangay clearance?
+
+Conversation:
+Resident: Who is the officer of the day on Monday?
+Assistant: KGD. Edith D. Marquez, KGD. Elisa D. Cagalitan and KGD. Gladiolita F. Rapelo.
+Follow-up: how about Friday?
+Rewritten: Who is the officer of the day on Friday?
+
+Conversation:
+Resident: Who is the barangay treasurer?
+Assistant: The Barangay Treasurer is Treasurer Helen F. Villanueva.
+Follow-up: How much is the rental of monobloc chairs?
+Rewritten: How much is the rental of monobloc chairs?
+"""
+
+
+# "he/she/his/her" with no earlier question cannot be resolved: retrieval
+# would grab some random official and the LLM would answer confidently.
+PERSON_PRONOUN_PATTERN = re.compile(
+    r"\b(he|she|him|her|his|hers|siya|niya|kanya)\b", re.IGNORECASE
+)
+
+CLARIFY_MESSAGE = (
+    "Who do you mean? Please include the name or position of the "
+    "official (for example: \"What days is Kagawad Joel Atioan on duty?\")."
+)
+
+
+def needs_clarification(query: str, history: list) -> bool:
+    """
+    True for a short question about "he/she" when there is no earlier
+    question to tell who that is. Longer questions are left alone, since
+    "her" there is usually part of a complete question
+    ("How can a mother register her child for day care?").
+    """
+    return not history \
+        and bool(PERSON_PRONOUN_PATTERN.search(query)) \
+        and len(query.split()) <= FOLLOW_UP_MAX_WORDS
+
+
+def looks_like_follow_up(query: str) -> bool:
+    return bool(FOLLOW_UP_PATTERN.search(query)) \
+        or len(query.split()) <= FOLLOW_UP_MAX_WORDS
+
+
+def format_history(history: list[tuple[str, str]]) -> str:
+    lines = []
+    for question, answer in history[-HISTORY_TURNS:]:
+        short = " ".join(answer.split())
+        if len(short) > 300:
+            short = short[:300] + "..."
+        lines += [f"Resident: {question}", f"Assistant: {short}"]
+    return "\n".join(lines)
+
+
+def rewrite_follow_up(query: str, history: list[tuple[str, str]]) -> str:
+    """
+    Returns a stand-alone version of the question.
+    Questions without history, or that do not look like follow-ups,
+    are returned unchanged (no extra LLM call).
+    """
+
+    if not history or not looks_like_follow_up(query):
+        return query
+
+    prompt = (
+        f"{REWRITE_PROMPT}\n"
+        f"Conversation:\n{format_history(history)}\n"
+        f"Follow-up: {query}\n"
+        f"Rewritten:"
+    )
+
+    try:
+        text = rewriter_llm.invoke(prompt).content.strip()
+    except Exception:
+        return query
+
+    # Keep only the first line and remove labels/quotes the model adds
+    text = text.splitlines()[0].strip() if text else ""
+    text = re.sub(r"^(rewritten( question)?|question)\s*:\s*", "", text,
+                  flags=re.IGNORECASE)
+    text = text.strip(" \"'*`")
+
+    # Fall back to the original if the rewrite looks broken
+    too_long = len(text.split()) > 3 * len(query.split()) + 25
+    if not text or too_long or "?" in text[:-1] and text.count("?") > 1:
+        return query
+
+    return text
+
 
 def print_response(text: str):
     print("\n" + "=" * 60)
@@ -686,13 +1486,17 @@ def main():
     print(" LOCAL GOVERNMENT SERVICES & ORDINANCE ASSISTANT")
     print("=" * 60)
 
-    print(f"Knowledge Base Documents : {len(raw_docs)}")
+    print(f"Knowledge Base Files     : {len(loaded_files)}")
     print(f"Generated Chunks         : {len(chunks)}")
     print(f"Embedding Model          : {EMBEDDING_MODEL}")
     print(f"LLM Model                : {LLM_MODEL}")
 
     print("\nAssistant ready!")
-    print("Type 'exit', 'quit', or 'q' to stop.\n")
+    print("Type 'exit', 'quit', or 'q' to stop.")
+    print("Type 'new' to start a new topic (forget earlier questions).\n")
+
+    # (stand-alone question, answer) pairs for follow-up questions
+    history: list[tuple[str, str]] = []
 
     while True:
 
@@ -707,6 +1511,11 @@ def main():
                 print("\nExiting assistant.")
                 break
 
+            if query.lower() in RESET_COMMANDS:
+                history.clear()
+                print_response("Okay, starting a new topic. What would you like to ask?")
+                continue
+
             # ------------------------------------------------
             # SMALL TALK (skips retrieval and the LLM entirely)
             # ------------------------------------------------
@@ -716,6 +1525,21 @@ def main():
             if small_talk_reply:
                 print_response(small_talk_reply)
                 continue
+
+            # ------------------------------------------------
+            # FOLLOW-UP QUESTIONS -> complete question
+            # ------------------------------------------------
+
+            if needs_clarification(query, history):
+                print_response(CLARIFY_MESSAGE)
+                continue
+
+            standalone = rewrite_follow_up(query, history)
+
+            if standalone != query:
+                print(f"\n(Understood as: {standalone})")
+
+            query = standalone
 
             # ------------------------------------------------
             # RETRIEVE DOCUMENTS
@@ -739,6 +1563,13 @@ def main():
             print("\nRetrieved sources:")
 
             for index, doc in enumerate(top_chunks, start=1):
+
+                if not SHOW_RETRIEVED_CHUNKS:
+                    print(
+                        f"  [{index}] {doc.metadata.get('similarity_score', 0):.4f}"
+                        f"  {doc.metadata.get('source', 'Unknown')}"
+                    )
+                    continue
 
                 print(f"\n[Retrieved Chunk {index}]")
 
@@ -783,6 +1614,9 @@ def main():
             )
 
             print_response(answer)
+
+            history.append((query, answer))
+            del history[:-HISTORY_TURNS]
 
         except KeyboardInterrupt:
 
