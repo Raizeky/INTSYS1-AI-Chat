@@ -197,6 +197,20 @@ TESTS = [
      "must_include": ["united and resilient"], "source": "Mandate"},
 
     # ---------------- Services only in 01_Barangay_services ----------------
+    {"q": "what are the health services?",
+     "must_include": ["medical", "maternal", "immunization", "dental", "vitamin a"],
+     "source": "07_Health_Services"},
+    {"q": "What vaccines are available at the health center?",
+     "must_include": ["measles", "polio", "bcg", "dpt", "hepatitis b"],
+     "source": "07_Health_Services"},
+    {"q": "What do I need to bring for my child's immunization?",
+     "must_include": ["monitoring chart"], "source": "07_Health_Services"},
+    {"q": "Where can I get vitamin A and deworming for my child?",
+     "must_include_any": ["barangay hall", "health district clinic"],
+     "must_not_include": ["monitoring chart"], "source": "07_Health_Services"},
+    {"q": "What are the socio-economic services of the barangay?",
+     "must_include": ["livelihood", "senior", "day care", "nfa"],
+     "source": "06_Socio-Economic_Services"},
     {"q": "Is there a fee for livelihood training?",
      "must_include_any": ["no fee", "free", "not required"],
      "source": "06_Socio-Economic_Services"},
@@ -316,7 +330,7 @@ def group_of(t: dict) -> str:
     return "services"
 
 
-def run(groups=None, max_minutes=None):
+def run(groups=None, max_minutes=None, labels=None):
     """
     groups      : run only these groups, in this order
                   (services, conversations, officials, offtopic)
@@ -337,6 +351,12 @@ def run(groups=None, max_minutes=None):
         else:
             plan += [(f"{i:02d}", t, None) for i, t in enumerate(TESTS, start=1)
                      if group_of(t) == g]
+
+    # --labels 57 58 C3 : only these questions (C3 = every turn of
+    # conversation 3)
+    if labels:
+        plan = [p for p in plan
+                if p[0] in labels or p[0].split(".")[0] in labels]
 
     histories = {}
     total = 0
@@ -455,6 +475,8 @@ if __name__ == "__main__":
                         help="run only these groups (in this order)")
     parser.add_argument("--max-minutes", type=float,
                         help="stop starting new questions after this many minutes")
+    parser.add_argument("--labels", nargs="+",
+                        help="run only these questions, e.g. --labels 14 57 C3")
     args = parser.parse_args()
 
-    sys.exit(0 if run(args.only, args.max_minutes) else 1)
+    sys.exit(0 if run(args.only, args.max_minutes, args.labels) else 1)
