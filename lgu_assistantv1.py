@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import random
 import logging
 from pathlib import Path
@@ -54,7 +55,7 @@ TABLE_WHOLE_MAX = 1600
 # A whole PDF up to this size (characters) is kept as ONE chunk, so a
 # short one-service document is always retrieved complete.
 # 5 chunks of this size + the system prompt still fit in LLM_NUM_CTX.
-DOC_WHOLE_MAX = 3200
+DOC_WHOLE_MAX = 3800
 
 # Text chunks shorter than this (e.g. a lone heading) are merged
 # into the next chunk of the same file
@@ -74,7 +75,9 @@ LLM_GPU_OPTIONS = (
 )
 
 # Print every retrieved chunk (useful while testing the knowledge base)
-SHOW_RETRIEVED_CHUNKS = True
+# Off for residents: they only see the answer. For testing, turn it on
+# here or without editing the file:  $env:LGU_DEBUG="1"
+SHOW_RETRIEVED_CHUNKS = os.environ.get("LGU_DEBUG", "") == "1"
 
 # If the best chunk scores below this, the question is probably off-topic.
 # Tune by testing a few off-topic queries and watching the printed scores.
@@ -691,7 +694,7 @@ def table_to_documents(table: dict, base_meta: dict) -> list[Document]:
     return docs
 
 
-def service_summary(tables: list[dict]) -> str:
+def service_summary(tables: list[dict], description: str = "") -> str:
     """
     One summary line for a one-service document (a Citizen's Charter page),
     taken only from its own tables: the TOTAL row and the requirements.
@@ -737,6 +740,20 @@ def service_summary(tables: list[dict]) -> str:
     if not any(p.startswith("Total fee") for p in parts):
         return ""
 
+    # The service's own description, e.g. "It is effective for 15 days and
+    # is not extendible." (BPO). Without it, "how long is a BPO effective?"
+    # was answered with a step's processing time ("15 minutes").
+    lines = [ln.strip() for ln in description.splitlines() if ln.strip()]
+    if lines and re.match(r"^\d+\.\s", lines[0]):   # "12. Barangay Protection ..."
+        lines = lines[1:]
+        # a title that wrapped onto a 2nd short line ("... and Similar" /
+        # "Documents") is still title, not description
+        if lines and len(lines[0].split()) <= 2 and not lines[0].endswith("."):
+            lines = lines[1:]
+    about = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    if about:
+        parts.insert(0, f"About this service: {about}")
+
     return "KEY FACTS OF THIS SERVICE:\n" + "\n".join(f"- {p}" for p in parts)
 
 
@@ -781,7 +798,7 @@ def load_pdf(file_path: Path, base_meta: dict) -> list[Document]:
     # different services look almost the same, and the LLM mixed them up
     # (clearance requirements answered with the business clearance list).
     table_docs = docs
-    summary = service_summary(tables) if pdfplumber is not None else ""
+    summary = service_summary(tables, full_text) if pdfplumber is not None else ""
     shown = [summary, full_text] + [
         f"[{d.metadata['section']}]\n"
         + (d.metadata.get("display_content") or d.page_content)
@@ -898,58 +915,86 @@ splitter = RecursiveCharacterTextSplitter(
     separators=["\n\n", "\n", ". ", " ", ""]
 )
 
+# A section heading in a text file: "C. IMMUNIZATION SERVICES"
+# (letter, dot, then a line without lowercase letters). Sub-items such
+# as "A. Old residents: ..." have lowercase letters and are not headings.
+SECTION_HEADING = re.compile(r"^[ \t]*[A-Z]\.[ \t]+[^a-z\n]+$", re.MULTILINE)
+
+
+def split_into_sections(doc: Document) -> list[Document] | None:
+    """
+    Split a text file at its section headings (A., B., C., ...).
+
+    Cutting a file every CHUNK_SIZE characters left chunks such as
+    "Avail of the necessary immunization services..." that no longer
+    say which service they belong to, so the LLM mixed up sections.
+    Now every chunk carries its section heading, and an extra "outline"
+    chunk lists all sections of the file, which answers questions like
+    "what are the health services?".
+
+    Returns None when the file has fewer than 2 headings.
+    """
+
+    text = doc.page_content
+    starts = [m.start() for m in SECTION_HEADING.finditer(text)]
+
+    if len(starts) < 2:
+        return None
+
+    preamble = text[:starts[0]].strip()      # e.g. "BARANGAY HEALTH SERVICES"
+    bounds = starts + [len(text)]
+    sections = [text[a:b].strip() for a, b in zip(bounds, bounds[1:])]
+    headings = [s.splitlines()[0].strip() for s in sections]
+
+    docs = []
+
+    for heading, body in zip(headings, sections):
+        section_doc = Document(
+            page_content=body,
+            metadata={**doc.metadata, "section": heading,
+                      "content_type": "section"},
+        )
+        # One chunk per section; only a very long section is split, and
+        # every piece keeps the section heading (see add_chunk_header)
+        if len(body) <= TABLE_WHOLE_MAX:
+            docs.append(section_doc)
+        else:
+            docs.extend(splitter.split_documents([section_doc]))
+
+    title = preamble.splitlines()[0] if preamble else doc.metadata.get("title", "")
+    outline = (
+        f"{title} - this document covers {len(headings)} services:\n"
+        + "\n".join(headings)
+        + ("\n\n" + preamble if preamble and "\n" in preamble else "")
+    )
+    docs.append(Document(
+        page_content=outline,
+        metadata={**doc.metadata, "section": "List of all services in this document",
+                  "content_type": "outline"},
+    ))
+
+    return docs
+
+
 chunks = []
 
 for doc in raw_docs:
 
-    source = doc.metadata.get("source", "")
+    content_type = doc.metadata.get("content_type", "")
 
     # PDF tables are already split row-by-row into chunk-sized pieces,
     # and a whole short PDF is deliberately one chunk
-    if doc.metadata.get("content_type", "").startswith(("table", "document")):
+    if content_type.startswith(("table", "document")):
         chunks.append(doc)
+        continue
 
-    # Special handling for Katarungang Pambarangay
-    elif "09_Katarungang_Pambarangay" in source:
+    # Text with section headings (A., B., C., ...): one chunk per section
+    sections = split_into_sections(doc) if content_type == "text" else None
 
-        # Identify the main service headings
-        pattern = r"(?=^[ \t]*[A-D]\.\s+)"
-
-        sections = re.split(
-            pattern,
-            doc.page_content,
-            flags=re.MULTILINE
-        )
-
-        for section in sections:
-
-            section = section.strip()
-
-            if not section:
-                continue
-
-            # Preserve the original document metadata
-            section_doc = Document(
-                page_content=section,
-                metadata={
-                    **doc.metadata,
-                    "service_section": section.split("\n")[0].strip()
-                }
-            )
-
-            # Split only if an individual service is too long
-            section_chunks = splitter.split_documents(
-                [section_doc]
-            )
-
-            chunks.extend(section_chunks)
-
+    if sections:
+        chunks.extend(sections)
     else:
-
-        # Keep existing chunking for all other documents
-        chunks.extend(
-            splitter.split_documents([doc])
-        )
+        chunks.extend(splitter.split_documents([doc]))
 
 if not chunks:
     raise ValueError(
@@ -1190,6 +1235,24 @@ llm = ChatOllama(
 )
 
 print("Ollama connected successfully.")
+
+
+# Ollama's GPU runner sometimes crashes mid-answer on this hardware
+# ("CUDA error: misaligned address" / "illegal memory access"). Ollama
+# restarts the runner by itself, so the same request usually works when
+# sent again. Retry a few times before showing the resident an error.
+LLM_RETRIES = 2
+
+
+def invoke_with_retry(model, messages):
+    for attempt in range(LLM_RETRIES + 1):
+        try:
+            return model.invoke(messages)
+        except Exception as e:
+            if attempt == LLM_RETRIES:
+                raise
+            print(f"\n(The AI model had a problem: {type(e).__name__}. Trying again...)")
+            time.sleep(3)
 
 
 # ============================================================
@@ -1554,7 +1617,7 @@ add "I could not find this information" anywhere in your answer.
 
 ANSWER:"""
 
-    response = llm.invoke([
+    response = invoke_with_retry(llm, [
         ("system", system_prompt),
         ("human", user_message),
     ])
@@ -1782,7 +1845,7 @@ def rewrite_follow_up(query: str, history: list[tuple[str, str]]) -> str:
     )
 
     try:
-        text = rewriter_llm.invoke(prompt).content.strip()
+        text = invoke_with_retry(rewriter_llm, prompt).content.strip()
     except Exception:
         return query
 
@@ -1795,6 +1858,13 @@ def rewrite_follow_up(query: str, history: list[tuple[str, str]]) -> str:
     # Fall back to the original if the rewrite looks broken
     too_long = len(text.split()) > 3 * len(query.split()) + 25
     if not text or too_long or "?" in text[:-1] and text.count("?") > 1:
+        return query
+
+    # Only capitals/punctuation changed: keep the resident's own words
+    def simple(s):
+        return re.sub(r"[^\w]+", " ", s).strip().lower()
+
+    if simple(text) == simple(query):
         return query
 
     return text
@@ -1888,16 +1958,12 @@ def main():
             # DISPLAY RETRIEVED SOURCES AND SCORES
             # ------------------------------------------------
 
-            print("\nRetrieved sources:")
+            # Residents only see the answer; the retrieved chunks are shown
+            # only in debug mode (SHOW_RETRIEVED_CHUNKS / LGU_DEBUG=1)
+            if SHOW_RETRIEVED_CHUNKS:
+                print("\nRetrieved sources:")
 
-            for index, doc in enumerate(top_chunks, start=1):
-
-                if not SHOW_RETRIEVED_CHUNKS:
-                    print(
-                        f"  [{index}] {doc.metadata.get('similarity_score', 0):.4f}"
-                        f"  {doc.metadata.get('source', 'Unknown')}"
-                    )
-                    continue
+            for index, doc in enumerate(top_chunks if SHOW_RETRIEVED_CHUNKS else [], start=1):
 
                 print(f"\n[Retrieved Chunk {index}]")
 
