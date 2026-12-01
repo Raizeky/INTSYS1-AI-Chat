@@ -262,6 +262,62 @@ def first_row_is_bold(page, table) -> bool | None:
     return True if seen else None
 
 
+PRICE_LINE = re.compile(r"^(₱|PHP|Php|P)\s?[\d,]+(\.\d+)?$")
+
+
+def price_list_for_row(page, row) -> list[list]:
+    """
+    A cell with several prices, each on its own line, next to a cell that
+    lists items, e.g. (Barangay Facilities):
+
+        Agency Actions          Fees
+        Monoblock (rented       P10.00
+        per chair)
+        Wok (rented per         P30.00
+        piece)
+        Caldero (10 Liters,     P50.00
+
+    Read as plain text the two cells lose the link between item and price.
+    Each price is paired with the item text that starts on the same line
+    (until the next price). Returns [[item, price, item_column], ...].
+    """
+
+    cells = row.cells
+    lines = [
+        page.crop(c).extract_text_lines() if c else []
+        for c in cells
+    ]
+
+    for col, cell_lines in enumerate(lines):
+        prices = [ln for ln in cell_lines if PRICE_LINE.match(ln["text"].strip())]
+        if len(prices) < 2:
+            continue
+
+        # the item column: the cell to the left that has text on the
+        # same line as the first price
+        for item_col in range(col - 1, -1, -1):
+            if any(abs(ln["top"] - prices[0]["top"]) < 2 for ln in lines[item_col]):
+                break
+        else:
+            continue
+
+        pairs = []
+        for i, price in enumerate(prices):
+            start = price["top"] - 2
+            end = prices[i + 1]["top"] - 2 if i + 1 < len(prices) else float("inf")
+            item = " ".join(
+                ln["text"].strip() for ln in lines[item_col]
+                if start <= ln["top"] < end
+            )
+            if item:
+                pairs.append([item, price["text"].strip(), item_col])
+
+        if len(pairs) >= 2:
+            return pairs
+
+    return []
+
+
 def find_table_title(page, table_top: float, min_top: float) -> str:
     """
     The title of a table is the block of text lines sitting directly
@@ -312,11 +368,18 @@ def extract_pdf_tables_and_text(file_path: Path):
 
             for table in found:
 
-                rows = [
-                    [clean_cell(c) for c in row]
-                    for row in table.extract()
+                raw_rows = table.extract()
+                price_lists = [
+                    price_list_for_row(page, r) for r in table.rows
+                ] if len(table.rows) == len(raw_rows) else [[]] * len(raw_rows)
+
+                kept = [
+                    ([clean_cell(c) for c in row], prices)
+                    for row, prices in zip(raw_rows, price_lists)
                 ]
-                rows = [r for r in rows if any(r)]
+                kept = [(r, p) for r, p in kept if any(r)]
+                rows = [r for r, _ in kept]
+                row_prices = [p for _, p in kept]
 
                 if not rows:
                     continue
@@ -340,7 +403,9 @@ def extract_pdf_tables_and_text(file_path: Path):
 
                 if same_shape and (repeats_header or not title):
                     # Continuation of the previous table on a new page
-                    new_rows = rows[1:] if repeats_header else rows
+                    skip = 1 if repeats_header else 0
+                    new_rows = rows[skip:]
+                    new_prices = row_prices[skip:]
 
                     # A row cut by the page break continues in the first
                     # row of the new page, which then has empty cells:
@@ -348,12 +413,19 @@ def extract_pdf_tables_and_text(file_path: Path):
                     if new_rows and last["rows"] and "" in new_rows[0] \
                             and not any("TOTAL" in c for c in new_rows[0]):
                         prev = last["rows"][-1]
+                        fragment = new_rows[0]
                         last["rows"][-1] = [
-                            f"{a} {b}".strip() for a, b in zip(prev, new_rows[0])
+                            f"{a} {b}".strip() for a, b in zip(prev, fragment)
                         ]
-                        new_rows = new_rows[1:]
+                        # The last item of a price list may continue here
+                        # too ("Caldero (10 Liters," + "rented per piece)")
+                        prices = last["prices"][-1]
+                        if prices and fragment[prices[-1][2]]:
+                            prices[-1][0] += " " + fragment[prices[-1][2]]
+                        new_rows, new_prices = new_rows[1:], new_prices[1:]
 
                     last["rows"].extend(new_rows)
+                    last["prices"].extend(new_prices)
                     last["pages"].append(page_no)
                     continue
 
@@ -363,14 +435,15 @@ def extract_pdf_tables_and_text(file_path: Path):
                     # Two columns without a header row: a list of
                     # "label | value" pairs (e.g. Office / Classification /
                     # Who may avail)
-                    header, body = [], rows
+                    header, body, prices = [], rows, row_prices
                 else:
-                    header, body = rows[0], rows[1:]
+                    header, body, prices = rows[0], rows[1:], row_prices[1:]
 
                 tables.append({
                     "title": title,
                     "header": header,
                     "rows": body,
+                    "prices": prices,   # per row: [[item, price, col], ...]
                     "columns": len(rows[0]),
                     "pages": [page_no],
                 })
@@ -495,8 +568,9 @@ def table_to_documents(table: dict, base_meta: dict) -> list[Document]:
 
     row_lines = []
     row_display = {}   # embedded row text -> text shown to the LLM
+    all_prices = table.get("prices") or [[] for _ in table["rows"]]
 
-    for row in table["rows"]:
+    for row, prices in zip(table["rows"], all_prices):
 
         if any(is_list_cell(v) for v in row[1:]):
             # Row with a list cell (e.g. a day and its officers): write it
@@ -536,6 +610,9 @@ def table_to_documents(table: dict, base_meta: dict) -> list[Document]:
         position = position_of(row[0]) if row and row[0] else None
         if position:
             fields.append(f"Position: {position}")
+        if prices:
+            fields.append("Price List: " + "; ".join(
+                f"{item} = {price}" for item, price, _ in prices))
         row_lines.append(" | ".join(fields))
         row_display[row_lines[-1]] = "\n".join(fields)
 
@@ -651,6 +728,11 @@ def service_summary(tables: list[dict]) -> str:
             reqs = [r[0] for r in table["rows"] if r and r[0]]
             if reqs:
                 parts.append("Requirements: " + "; ".join(reqs))
+
+        # Price lists found in the steps (e.g. rental fee of each item)
+        for prices in table.get("prices") or []:
+            for item, price, _ in prices:
+                parts.append(f"Price: {item} = {price}")
 
     if not any(p.startswith("Total fee") for p in parts):
         return ""
@@ -1505,6 +1587,11 @@ NOT_FOUND_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Record headings build_context() puts in front of each record
+RECORD_LABEL_PATTERN = re.compile(
+    r"^\s*\[(MOST RELEVANT RECORD|Other record \d+)\b", re.MULTILINE
+)
+
 # Answers with fewer letters/digits than this (after removing the
 # sentence) are not considered a real answer
 MIN_REAL_ANSWER_CHARS = 30
@@ -1525,6 +1612,13 @@ def clean_answer(answer: str) -> str:
     """
 
     answer = answer.strip()
+
+    # The model sometimes keeps copying the context after its answer
+    # ("[Other record 4: ...] Source: ..."). Those labels only exist in
+    # the context, so everything from the first one on is cut off.
+    leak = RECORD_LABEL_PATTERN.search(answer)
+    if leak and leak.start() > 0:
+        answer = answer[:leak.start()].rstrip(" \n-")
 
     if not NOT_FOUND_PATTERN.search(answer):
         return answer
