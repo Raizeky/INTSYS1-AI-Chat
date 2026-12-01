@@ -164,6 +164,12 @@ TESTS = [
     {"q": "How do I request a copy of barangay records and how much?",
      "must_include": ["request letter"], "must_include_any": FREE,
      "source": RECORDS},
+    {"q": "how much chair to rent ?",
+     "must_include": ["10"], "must_not_include": ["30.00", "50.00"],
+     "source": FACILITIES},
+    {"q": "magkano ang upuan?",
+     "must_include": ["10"], "must_not_include": ["30.00", "50.00"],
+     "source": FACILITIES},
     {"q": "How much is the rental of monobloc chairs?",
      "must_include": ["10"], "must_not_include": ["200"],
      "source": FACILITIES},
@@ -236,6 +242,8 @@ def check_clean_answer():
         (nf, nf),                                               # real not-found
         (f"{nf} Sorry.", nf),                                   # nothing else
         (real, real),                                           # untouched
+        (f"{real}\n\n[Other record 4: Barangay Protection Order BPO]\n"
+         f"Source: x.pdf", real),                               # copied context
     ]
     for given, expected in cases:
         got = app.clean_answer(given)
