@@ -1,0 +1,15 @@
+# Barangay Assistant - Python packages
+# Install with:  pip install -r requirements.txt
+#
+# Web front end
+flask>=3.0
+
+# RAG engine (lgu_assistantv1.py)
+numpy
+langchain-core
+langchain-text-splitters
+langchain-huggingface
+langchain-ollama
+sentence-transformers      # needed by HuggingFaceEmbeddings (BAAI/bge-small-en-v1.5)
+pdfplumber                 # table-aware PDF reader (Citizen's Charter PDFs)
+pypdf                      # plain-text PDF fallback

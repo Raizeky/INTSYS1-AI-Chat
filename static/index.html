@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Barangay Assistant</title>
+  <meta name="description" content="Ask about barangay services, fees, requirements, officials and schedules.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e5696f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/%3E%3C/svg%3E">
+  <!-- Apply the saved theme before first paint (prevents a dark/light flash) -->
+  <script>
+    (function () {
+      try {
+        var t = JSON.parse(localStorage.getItem("barangay.theme"));
+        if (t !== "dark" && t !== "light") {
+          t = window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        }
+        document.documentElement.setAttribute("data-theme", t);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<!-- ============ ICON SPRITE (stroke icons, inherit currentColor) ============ -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1.1-4.6A8 8 0 1 1 21 12z"/></symbol>
+    <symbol id="i-chev-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-chev-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><path d="M16 4.7a3.5 3.5 0 0 1 0 6.6M18 14.8c1.9.7 3.2 2.4 3.5 5.2"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></symbol>
+    <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M4 7a2 2 0 0 1 2-2h12v4"/><path d="M4 7v11a2 2 0 0 0 2 2h14V9H6a2 2 0 0 1-2-2z"/><circle cx="16.5" cy="14.5" r="1"/></symbol>
+    <symbol id="i-heart" viewBox="0 0 24 24"><path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7z"/></symbol>
+    <symbol id="i-scale" viewBox="0 0 24 24"><path d="M12 3v18M7 21h10M5 7h14"/><path d="m5 7-3 7a3.5 3.5 0 0 0 6 0zM19 7l-3 7a3.5 3.5 0 0 0 6 0z"/></symbol>
+    <symbol id="i-chair" viewBox="0 0 24 24"><path d="M7 4h10v8H7zM6 12h12v3H6zM8 15v5M16 15v5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-hall" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+  </defs>
+</svg>
+
+<div class="app" id="app">
+
+  <!-- ===================== SIDEBAR ===================== -->
+  <aside class="sidebar" id="sidebar" aria-label="Sidebar">
+    <div class="side-head">
+      <button class="icon-btn" id="menuBtn" type="button" aria-label="Hide sidebar (Ctrl+B)" title="Hide sidebar (Ctrl+B)">
+        <svg class="ico"><use href="#i-menu"/></svg>
+      </button>
+      <span class="brand">Barangay</span>
+    </div>
+
+    <nav class="side-nav">
+      <button class="nav-item accent" id="navSearch" type="button">
+        <svg class="ico"><use href="#i-search"/></svg><span>Search</span><kbd>Ctrl K</kbd>
+      </button>
+      <button class="nav-item accent" id="navNew" type="button">
+        <svg class="ico"><use href="#i-plus"/></svg><span>New Chat</span>
+      </button>
+
+      <button class="nav-item accent" id="navChats" type="button" aria-expanded="true">
+        <svg class="ico"><use href="#i-chat"/></svg><span>Chats</span>
+        <svg class="ico chev"><use href="#i-chev-right"/></svg>
+      </button>
+      <div class="chat-list" id="chatList" role="list"></div>
+
+      <button class="nav-item accent" id="navQuick" type="button" aria-expanded="true">
+        <svg class="ico"><use href="#i-bolt"/></svg><span>Quick Ask</span>
+        <svg class="ico chev"><use href="#i-chev-down"/></svg>
+      </button>
+      <div class="quick-list" id="quickList" role="list"></div>
+    </nav>
+
+    <div class="side-foot">
+      <button class="nav-item" id="navTheme" type="button">
+        <svg class="ico" id="themeIcon"><use href="#i-sun"/></svg><span id="themeLabel">Light theme</span>
+      </button>
+      <button class="nav-item" id="navClear" type="button">
+        <svg class="ico"><use href="#i-trash"/></svg><span>Clear all chats</span>
+      </button>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <!-- ===================== MAIN ===================== -->
+  <main class="main" id="main">
+    <header class="topbar">
+      <button class="icon-btn only-collapsed" id="menuBtn2" type="button" aria-label="Show sidebar (Ctrl+B)" title="Show sidebar (Ctrl+B)">
+        <svg class="ico"><use href="#i-menu"/></svg>
+      </button>
+      <button class="title-btn" id="titleBtn" type="button" title="Search chats (Ctrl+K)">
+        <span id="chatTitle">New Chat</span>
+        <svg class="ico sm"><use href="#i-chev-down"/></svg>
+      </button>
+    </header>
+
+    <section class="scroll" id="scroll" aria-live="polite">
+      <!-- Empty state -->
+      <div class="hero" id="hero">
+        <div class="logo-row">
+          <svg class="logo"><use href="#i-hall"/></svg>
+          <h1>Barangay Assistant</h1>
+        </div>
+        <p class="tagline">Services, fees, requirements and officials.</p>
+        <p class="tip">Tip: press Ctrl+B to toggle the sidebar.</p>
+        <div class="pill" id="statusPill" data-tone="warn" role="status">
+          <svg class="ico sm"><use href="#i-eye"/></svg>
+          <span id="statusText">Connecting...</span>
+        </div>
+        <div class="suggest" id="suggest"></div>
+      </div>
+
+      <!-- Conversation -->
+      <div class="thread" id="thread"></div>
+    </section>
+
+    <!-- ===================== COMPOSER ===================== -->
+    <div class="composer-wrap">
+      <div class="popover" id="topicsPop" hidden>
+        <div class="pop-box">
+          <div class="pop-title">Quick questions</div>
+          <div id="topicsList"></div>
+        </div>
+      </div>
+
+      <form class="composer" id="composer" autocomplete="off">
+        <div class="row-top">
+          <textarea id="input" rows="1" maxlength="1000" placeholder="Message Barangay Assistant ..." aria-label="Your question"></textarea>
+          <span class="model-chip" id="modelChip" title="AI model">model</span>
+        </div>
+        <div class="row-bottom">
+          <div class="left">
+            <button class="icon-btn boxed" id="topicsBtn" type="button" aria-label="Quick questions" title="Quick questions">
+              <svg class="ico"><use href="#i-chev-up"/></svg>
+            </button>
+            <button class="icon-btn boxed" id="searchBtn" type="button" aria-label="Search chats" title="Search chats (Ctrl+K)">
+              <svg class="ico"><use href="#i-search"/></svg>
+            </button>
+          </div>
+          <div class="right">
+            <div class="seg" id="srcToggle" role="group" aria-label="Show sources">
+              <button type="button" data-v="on" class="on" aria-pressed="true">Sources</button>
+              <button type="button" data-v="off" aria-pressed="false">Hidden</button>
+            </div>
+            <button class="send" id="sendBtn" type="submit" aria-label="Send" title="Send (Enter)">
+              <svg class="ico"><use href="#i-arrow-up"/></svg>
+            </button>
+          </div>
+        </div>
+      </form>
+      <p class="disclaimer">Answers come only from the barangay knowledge base. For official transactions, please confirm with the Barangay Hall.</p>
+    </div>
+  </main>
+</div>
+
+<!-- ===================== SEARCH MODAL ===================== -->
+<div class="modal" id="searchModal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-label="Search chats">
+    <div class="modal-input">
+      <svg class="ico"><use href="#i-search"/></svg>
+      <input id="searchInput" type="text" placeholder="Search your chats ..." autocomplete="off">
+      <button class="icon-btn" id="searchClose" type="button" aria-label="Close"><svg class="ico"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-results" id="searchResults"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
