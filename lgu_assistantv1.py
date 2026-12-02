@@ -1,7 +1,9 @@
 import os
 import re
+import json
 import time
 import random
+import hashlib
 import logging
 from pathlib import Path
 
@@ -17,6 +19,11 @@ try:
 except ImportError:
     PdfReader = None
 
+try:
+    import faiss                 # vector database (pip install faiss-cpu)
+except ImportError:
+    faiss = None
+
 # pdfplumber/pdfminer print harmless font warnings for some PDFs
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
@@ -31,6 +38,10 @@ from langchain_ollama import ChatOllama
 # ============================================================
 
 KB_DIR = Path(__file__).parent / "barangay-rag-knowledge-base"
+
+# Where the FAISS vector index is saved (rebuilt automatically whenever
+# a document or the embedding model changes; safe to delete)
+VECTOR_DB_DIR = Path(__file__).parent / "vector_store"
 
 # bge-small found the right chunk for more test questions than
 # all-MiniLM-L6-v2 (e.g. "telephone number" -> "Tel No.") at a similar size.
@@ -1141,8 +1152,21 @@ print(f"Total chunks generated: {len(chunks)}")
 
 
 # ============================================================
-# 4. LOAD EMBEDDING MODEL
+# 4. EMBEDDING MODEL AND VECTOR DATABASE (FAISS)
 # ============================================================
+#
+# Every chunk becomes a 384-number vector (bge-small). The vectors are
+# stored in a FAISS index, the vector database the search runs against.
+#
+# - IndexFlatIP = exact search by inner product. The vectors are
+#   normalised to length 1, so inner product = cosine similarity.
+#   "Flat" means every vector is compared (no approximation): with ~60
+#   chunks this is instant and always finds the true best matches.
+# - The index is saved in VECTOR_DB_DIR together with a fingerprint of
+#   the chunks and the embedding model. On the next start, if nothing
+#   changed, the saved index is loaded instead of embedding everything
+#   again. Any change to a document (or the model) rebuilds it.
+# - Without faiss installed, the same search runs on a NumPy matrix.
 
 print("\nLoading embedding model...")
 
@@ -1155,23 +1179,82 @@ chunk_texts = [
     for chunk in chunks
 ]
 
-print("Generating document embeddings...")
 
-doc_vectors = np.array(
-    embeddings.embed_documents(chunk_texts),
-    dtype=np.float32
-)
+def normalize_rows(vectors: np.ndarray) -> np.ndarray:
+    """Scale every vector to length 1 (so inner product = cosine)."""
+    return vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-10)
 
-# Normalize vectors for cosine similarity
-doc_vectors_norm = doc_vectors / (
-    np.linalg.norm(
-        doc_vectors,
-        axis=1,
-        keepdims=True
-    ) + 1e-10
-)
 
-print("Document embeddings generated successfully.")
+def chunks_fingerprint() -> str:
+    """Changes whenever a chunk's text or the embedding model changes."""
+    h = hashlib.sha256(EMBEDDING_MODEL.encode("utf-8"))
+    for text in chunk_texts:
+        h.update(b"\x00" + text.encode("utf-8"))
+    return h.hexdigest()
+
+
+def load_saved_index(fingerprint: str):
+    """Returns the saved FAISS index if it matches these chunks, else None."""
+    index_file = VECTOR_DB_DIR / "index.faiss"
+    meta_file = VECTOR_DB_DIR / "index_meta.json"
+    if faiss is None or not index_file.exists() or not meta_file.exists():
+        return None
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if meta.get("fingerprint") != fingerprint:
+            return None
+        index = faiss.read_index(str(index_file))
+        return index if index.ntotal == len(chunk_texts) else None
+    except Exception as e:
+        print(f"  Could not load the saved vector index ({e}); rebuilding.")
+        return None
+
+
+def build_and_save_index(fingerprint: str):
+    """Embeds all chunks, builds the FAISS index and saves it to disk."""
+    print("Generating document embeddings...")
+    vectors = normalize_rows(np.array(
+        embeddings.embed_documents(chunk_texts), dtype=np.float32
+    ))
+    index = faiss.IndexFlatIP(vectors.shape[1])
+    index.add(vectors)
+    try:
+        VECTOR_DB_DIR.mkdir(parents=True, exist_ok=True)
+        faiss.write_index(index, str(VECTOR_DB_DIR / "index.faiss"))
+        (VECTOR_DB_DIR / "index_meta.json").write_text(json.dumps({
+            "fingerprint": fingerprint,
+            "embedding_model": EMBEDDING_MODEL,
+            "chunks": len(chunk_texts),
+            "dimensions": int(vectors.shape[1]),
+            "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }, indent=2), encoding="utf-8")
+    except OSError as e:
+        print(f"  Could not save the vector index ({e}); it will be rebuilt next time.")
+    return index
+
+
+doc_vectors_norm = None   # only used without faiss (NumPy fallback)
+
+if faiss is not None:
+    fingerprint = chunks_fingerprint()
+    vector_index = load_saved_index(fingerprint)
+    if vector_index is not None:
+        print(f"Loaded saved vector index ({vector_index.ntotal} vectors) "
+              f"from {VECTOR_DB_DIR.name}/")
+    else:
+        vector_index = build_and_save_index(fingerprint)
+        print(f"Built FAISS vector index ({vector_index.ntotal} vectors) "
+              f"and saved it to {VECTOR_DB_DIR.name}/")
+else:
+    vector_index = None
+    print("faiss not installed: using in-memory NumPy search "
+          "(pip install faiss-cpu)")
+    print("Generating document embeddings...")
+    doc_vectors_norm = normalize_rows(np.array(
+        embeddings.embed_documents(chunk_texts), dtype=np.float32
+    ))
+
+print("Vector database ready.")
 
 
 # ============================================================
@@ -1257,18 +1340,29 @@ def retrieve_top_k(
         np.linalg.norm(q_vec) + 1e-10
     )
 
-    scores = doc_vectors_norm @ q_vec
-
     # Retrieve more candidates before filtering
     candidate_count = min(k * 3, len(chunks))
 
-    top_indices = np.argsort(scores)[::-1][
-        :candidate_count
-    ]
+    if vector_index is not None:
+        # FAISS: exact inner-product search = cosine similarity
+        found_scores, found_ids = vector_index.search(
+            q_vec.reshape(1, -1), candidate_count
+        )
+        hits = [
+            (int(i), float(s))
+            for i, s in zip(found_ids[0], found_scores[0]) if i >= 0
+        ]
+    else:
+        # NumPy fallback: the same calculation, one matrix multiplication
+        scores = doc_vectors_norm @ q_vec
+        hits = [
+            (int(i), float(scores[i]))
+            for i in np.argsort(scores)[::-1][:candidate_count]
+        ]
 
     retrieved_docs = []
 
-    for index in top_indices:
+    for index, score in hits:
 
         doc = chunks[index]
 
@@ -1277,7 +1371,7 @@ def retrieve_top_k(
                 page_content=doc.page_content,
                 metadata={
                     **doc.metadata,
-                    "similarity_score": float(scores[index])
+                    "similarity_score": score
                 }
             )
         )
