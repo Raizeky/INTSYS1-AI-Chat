@@ -274,6 +274,14 @@ def run_pipeline(message: str, history: list[tuple[str, str]]):
                          text="Okay, starting a new topic. What would you like to ask?")
             return
 
+        # --- profanity: only insults -> polite reply; swearing + a real
+        #     question -> answer the cleaned question --------------------
+        if hasattr(m, "handle_profanity"):
+            rude_reply, message = m.handle_profanity(message)
+            if rude_reply:
+                yield ndjson(type="answer", kind="profanity", text=rude_reply, sources=[])
+                return
+
         # --- small talk: no retrieval, no LLM ---------------------------
         small_talk = m.handle_small_talk(message)
         if small_talk:
@@ -317,8 +325,9 @@ def run_pipeline(message: str, history: list[tuple[str, str]]):
             yield ndjson(
                 type="answer", kind="offtopic", sources=[], best=round(best, 3),
                 standalone=standalone,
-                text=("I'm sorry, I can only help with barangay services and "
-                      "ordinances. Is there something about those I can help you with?"),
+                text=getattr(m, "OUT_OF_SCOPE_MESSAGE",
+                             "I'm sorry, I can only help with barangay services and "
+                             "ordinances. Is there something about those I can help you with?"),
             )
             return
 
