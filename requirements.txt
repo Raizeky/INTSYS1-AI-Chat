@@ -6,6 +6,7 @@ flask>=3.0
 
 # RAG engine (lgu_assistantv1.py)
 numpy
+faiss-cpu                  # vector database (FAISS index, saved in vector_store/)
 langchain-core
 langchain-text-splitters
 langchain-huggingface
